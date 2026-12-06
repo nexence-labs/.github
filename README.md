@@ -23,19 +23,24 @@ Jobs:
 | Job | Secrets | What it does |
 | --- | --- | --- |
 | `preflight` | none | Runs the checks above. |
-| `implement` | the OAuth token, in the Claude step only | Checks again for an open PR, then checks out the default branch. Sets up PHP and Node if asked. Claude creates `<branch_prefix>issue-<n>-<slug>`, implements the spec, runs the test and lint commands, pushes, and opens a PR with `Closes #<n>`. |
+| `implement` | the OAuth token, in the Claude step only | Checks again for an open PR, then checks out the default branch. Names the branch `<branch_prefix>issue-<n>-<slug of the title>` and sets up PHP and Node if asked. Claude creates that branch, implements the spec, runs the test and lint commands, pushes through the action's `git-push.sh` wrapper, and opens a PR with `Closes #<n>`. |
 | `after` | `GITHUB_TOKEN` only | Marks the PR ready if it's a draft. Comments on the issue if there's no PR or Claude was denied any tools. |
 
 Claude's allowed tools:
 
 ```
-Read,Edit,Write,Glob,Grep,Bash(git checkout:*),Bash(git switch:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(gh pr create:*),Bash(gh pr ready:*),Bash(<test_command>:*),Bash(<lint_command>:*)[,<extra_allowed_tools>]
+Read,Edit,Write,Glob,Grep,Bash(git checkout:*),Bash(git switch:*),Bash(git add:*),Bash(git commit:*),Bash(<runner.temp>/claude-code-action/scripts/git-push.sh:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(gh pr create:*),Bash(gh pr ready:*),Bash(<test_command>:*),Bash(<lint_command>:*)[,<extra_allowed_tools>]
 ```
 
-The permission mode is `acceptEdits`, so any call outside this list is denied. A deny list also blocks:
+The permission mode is `acceptEdits`, so any call outside this list is denied.
 
+Pushes go only through `git-push.sh`, the action's own wrapper at the same pinned SHA. It accepts exactly `origin HEAD` with no flags and pushes to the one branch the workflow chose, so pushes are never forced and never land on another branch. A plain `git push:*` rule would also let through `--force` after the refspec and `--receive-pack` command execution. The wrapper copy is read-only, and Edit and Write are denied on it.
+
+A deny list also blocks:
+
+- plain `git push`,
 - `gh api`, `gh pr merge` / `review` / `edit` / `close` / `comment`, `gh issue`, `gh label`, `gh workflow`, `gh secret`, `gh repo`, `gh release`,
-- force pushes, `curl` and `wget`,
+- `curl` and `wget`,
 - edits under `.github/`.
 
 #### Calling it

@@ -114,11 +114,13 @@ jobs:
           [ "$IS_PR" = false ] || quiet "Comment is on a pull request; claude.yml handles @claude there."
           [[ "$NUM" =~ ^[0-9]+$ ]] && [[ "$COMMENT_ID" =~ ^[0-9]+$ ]] || quiet "Event has no issue or comment id."
           [ "$COMMENT_USER_ID" = "$OWNER_ID" ] || quiet "Comment is not from the owner."
-          printf '%s\n' "$COMMENT_BODY" | grep -qE '^@claude([^[:alnum:]_-]|$)' || quiet "No line of the comment starts with @claude."
+          # Here-strings, not pipes, and no grep -q: an early exit would SIGPIPE the writer
+          # and pipefail would turn a match on a long body into a failure.
+          grep -E '^@claude([^[:alnum:]_-]|$)' <<< "$COMMENT_BODY" > /dev/null || quiet "No line of the comment starts with @claude."
           [ "$ISSUE_USER_ID" = "$OWNER_ID" ] || quiet "Issue was not opened by the owner."
 
           # From here it is the owner's own spec issue, so a failed check gets one stop comment.
-          printf '%s\n' "$ISSUE_BODY" | grep -qiE '^##[[:space:]]+acceptance([^[:alnum:]]|$)' \
+          grep -iE '^##[[:space:]]+acceptance([^[:alnum:]]|$)' <<< "$ISSUE_BODY" > /dev/null \
             || stop "Auto-code stopped: the issue has no \`## Acceptance\` heading. Add one, then comment \`@claude\` again."
 
           existing=$(gh pr list --repo "$REPO" --state open --limit 200 \
@@ -201,6 +203,54 @@ jobs:
           # No GITHUB_TOKEN left in git config: the action sets up git auth with the app token.
           persist-credentials: false
 
+      # The workflow, not Claude, names the branch: <prefix>issue-<n>-<slug of the title>. The
+      # push wrapper below can then only ever update this one branch. A branch left by an
+      # earlier run that opened no PR gets the run id added, so a retry never needs a force push.
+      - name: Choose the branch name
+        id: branch
+        if: steps.dup.outputs.open == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          NUM: ${{ github.event.issue.number }}
+          PREFIX: ${{ inputs.branch_prefix }}
+          TITLE: ${{ github.event.issue.title }}
+        run: |
+          set -euo pipefail
+          slug=$(LC_ALL=C tr '[:upper:]' '[:lower:]' <<< "$TITLE" \
+            | LC_ALL=C sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//' \
+            | cut -d- -f1-5 | cut -c1-40 | sed -E 's/-+$//')
+          [ -n "$slug" ] || slug=spec
+          branch="${PREFIX}issue-${NUM}-${slug}"
+          if gh api "repos/$REPO/git/ref/heads/$branch" --silent 2> /dev/null; then
+            branch="${branch}-${GITHUB_RUN_ID}"
+          fi
+          git check-ref-format --branch "$branch" > /dev/null
+          echo "name=$branch" >> "$GITHUB_OUTPUT"
+
+      # Claude pushes only through the action's own git-push.sh, the same wrapper claude.yml
+      # uses: exactly `origin HEAD`, no flags, to the one branch recorded beside it, never
+      # forced (a plain `git push:*` rule also lets through --force after the refspec and
+      # --receive-pack/ext:: command execution). A copy at the same SHA as the Claude step
+      # below (keep the two in step), outside the workspace, made read-only and denied to
+      # Edit and Write.
+      - name: Set up the push wrapper
+        if: steps.dup.outputs.open == 'false'
+        env:
+          BRANCH: ${{ steps.branch.outputs.name }}
+          ACTION_SHA: 8691f69327002595490e21392d8cf8d0308763df
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/claude-code-action"
+          rm -rf "$dir"
+          git init -q "$dir"
+          git -C "$dir" fetch -q --depth=1 https://github.com/anthropics/claude-code-action "$ACTION_SHA"
+          git -C "$dir" -c advice.detachedHead=false checkout -q FETCH_HEAD
+          [ "$(git -C "$dir" rev-parse HEAD)" = "$ACTION_SHA" ]
+          rm -rf "$dir/.git"
+          printf '%s' "$BRANCH" > "$dir/scripts/.push-branch"
+          chmod -R a-w "$dir"
+
       # No secrets in this or the next steps' env. An empty github-token keeps setup-php from
       # writing a token into Composer's auth.json.
       - name: Set up PHP
@@ -247,17 +297,17 @@ jobs:
             ````
 
             Steps:
-            1. Create the branch `${{ inputs.branch_prefix }}issue-${{ github.event.issue.number }}-<short-slug>` from the current branch (`${{ github.event.repository.default_branch }}`), where <short-slug> is two to five lowercase words from the title joined by hyphens.
+            1. Create the branch with `git switch -c ${{ steps.branch.outputs.name }}` from the current branch (`${{ github.event.repository.default_branch }}`).
             2. Implement the spec. Follow CLAUDE.md if the repository has one.
             3. Run `${{ inputs.test_command }}` and `${{ inputs.lint_command }}`, fix what fails, and commit with a plain message.
-            4. Push the branch with `git push -u origin HEAD`, then run `gh pr create --base ${{ github.event.repository.default_branch }} --title "<a short title>" --body "Closes #${{ github.event.issue.number }}"`. Do not create a draft.
+            4. Push by running exactly `${{ runner.temp }}/claude-code-action/scripts/git-push.sh origin HEAD` (plain `git push` is not available), then run `gh pr create --base ${{ github.event.repository.default_branch }} --head ${{ steps.branch.outputs.name }} --title "<a short title>" --body "Closes #${{ github.event.issue.number }}"`. Do not create a draft.
 
-            Never create, edit or delete anything under `.github/`. Never push to `${{ github.event.repository.default_branch }}` or force-push. If you cannot finish, still push what you have and open the pull request, and say what is missing in its body after the Closes line.
+            Never create, edit or delete anything under `.github/`. If you cannot finish, still push what you have and open the pull request, and say what is missing in its body after the Closes line.
           claude_args: |
             --model claude-opus-5-5
             --permission-mode acceptEdits
-            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git checkout:*),Bash(git switch:*),Bash(git add:*),Bash(git commit:*),Bash(git push:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(gh pr create:*),Bash(gh pr ready:*),Bash(${{ inputs.test_command }}:*),Bash(${{ inputs.lint_command }}:*)${{ inputs.extra_allowed_tools != '' && format(',{0}', inputs.extra_allowed_tools) || '' }}"
-            --disallowedTools "Edit(.github/**),Write(.github/**),Bash(git push --force:*),Bash(git push -f:*),Bash(git push --force-with-lease:*),Bash(gh api:*),Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh pr edit:*),Bash(gh pr close:*),Bash(gh pr comment:*),Bash(gh issue:*),Bash(gh label:*),Bash(gh workflow:*),Bash(gh secret:*),Bash(gh repo:*),Bash(gh release:*),Bash(curl:*),Bash(wget:*)"
+            --allowedTools "Read,Edit,Write,Glob,Grep,Bash(git checkout:*),Bash(git switch:*),Bash(git add:*),Bash(git commit:*),Bash(${{ runner.temp }}/claude-code-action/scripts/git-push.sh:*),Bash(git status:*),Bash(git diff:*),Bash(git log:*),Bash(gh pr create:*),Bash(gh pr ready:*),Bash(${{ inputs.test_command }}:*),Bash(${{ inputs.lint_command }}:*)${{ inputs.extra_allowed_tools != '' && format(',{0}', inputs.extra_allowed_tools) || '' }}"
+            --disallowedTools "Edit(.github/**),Write(.github/**),Edit(/${{ runner.temp }}/claude-code-action/**),Write(/${{ runner.temp }}/claude-code-action/**),Bash(git push:*),Bash(gh api:*),Bash(gh pr merge:*),Bash(gh pr review:*),Bash(gh pr edit:*),Bash(gh pr close:*),Bash(gh pr comment:*),Bash(gh issue:*),Bash(gh label:*),Bash(gh workflow:*),Bash(gh secret:*),Bash(gh repo:*),Bash(gh release:*),Bash(curl:*),Bash(wget:*)"
 
       # Only the permission_denials of the result message leave this job, trimmed, for the
       # after job's comment. Nothing else from the execution log is passed on.
