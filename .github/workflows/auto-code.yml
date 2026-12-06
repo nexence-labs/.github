@@ -50,11 +50,13 @@ on:
 permissions: {}
 
 env:
-  # The one definition of "the open auto-code PR for this issue": a same-repository head
-  # whose branch starts with $p (<prefix>issue-<n>-), lowest number first. Input is the
-  # JSON of `gh pr list --json number,headRefName,isDraft,isCrossRepository`.
+  # The one definition of "the open auto-code PR for this issue": a head in this repository
+  # ($r) whose branch starts with $p (<prefix>issue-<n>-), lowest number first. Input is every
+  # page of `gh api --paginate repos/<repo>/pulls?state=open`, slurped with jq -s, so no
+  # number of open PRs can hide one.
   PR_FILTER: >-
-    [.[] | select((.isCrossRepository | not) and (.headRefName | startswith($p)))]
+    [.[][] | select((.head.repo.full_name // "" | ascii_downcase) == ($r | ascii_downcase)
+      and (.head.ref | startswith($p)))]
     | min_by(.number)
 
 jobs:
@@ -123,9 +125,8 @@ jobs:
           grep -iE '^##[[:space:]]+acceptance([^[:alnum:]]|$)' <<< "$ISSUE_BODY" > /dev/null \
             || stop "Auto-code stopped: the issue has no \`## Acceptance\` heading. Add one, then comment \`@claude\` again."
 
-          existing=$(gh pr list --repo "$REPO" --state open --limit 200 \
-              --json number,headRefName,isDraft,isCrossRepository \
-            | jq -r --arg p "${PREFIX}issue-${NUM}-" "$PR_FILTER | .number // empty")
+          existing=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+            | jq -s -r --arg r "$REPO" --arg p "${PREFIX}issue-${NUM}-" "$PR_FILTER | .number // empty")
           [ -z "$existing" ] || stop "PR already open: #$existing"
 
           echo "go=true" >> "$GITHUB_OUTPUT"
@@ -158,9 +159,8 @@ jobs:
           PREFIX: ${{ inputs.branch_prefix }}
         run: |
           set -euo pipefail
-          existing=$(gh pr list --repo "$REPO" --state open --limit 200 \
-              --json number,headRefName,isDraft,isCrossRepository \
-            | jq -r --arg p "${PREFIX}issue-${NUM}-" "$PR_FILTER | .number // empty")
+          existing=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+            | jq -s -r --arg r "$REPO" --arg p "${PREFIX}issue-${NUM}-" "$PR_FILTER | .number // empty")
           if [ -n "$existing" ]; then
             echo "PR #$existing is already open for this issue; stopping."
             echo "open=true" >> "$GITHUB_OUTPUT"
@@ -351,11 +351,10 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          pr=$(gh pr list --repo "$REPO" --state open --limit 200 \
-              --json number,headRefName,isDraft,isCrossRepository \
-            | jq -c --arg p "${PREFIX}issue-${NUM}-" "$PR_FILTER // empty")
+          pr=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" \
+            | jq -s -c --arg r "$REPO" --arg p "${PREFIX}issue-${NUM}-" "$PR_FILTER // empty")
 
-          if [ -n "$pr" ] && [ "$(jq -r '.isDraft' <<< "$pr")" = true ]; then
+          if [ -n "$pr" ] && [ "$(jq -r '.draft' <<< "$pr")" = true ]; then
             gh pr ready "$(jq -r '.number' <<< "$pr")" --repo "$REPO"
           fi
 
