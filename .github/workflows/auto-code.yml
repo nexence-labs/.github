@@ -469,7 +469,8 @@ jobs:
           if [[ "${DUP_PR:-}" =~ ^[0-9]+$ ]]; then
             body="Claude did not run: PR #$DUP_PR was already open."
           else
-            [[ "${DENIAL_COUNT:-0}" =~ ^[0-9]+$ ]] || DENIAL_COUNT=0
+            DENIAL_COUNT="${DENIAL_COUNT:-0}"
+            [[ "$DENIAL_COUNT" =~ ^[0-9]+$ ]] || DENIAL_COUNT=0
             if [ "$DENIAL_COUNT" -eq 0 ] && [ "${CLAUDE_OUTCOME:-}" != success ]; then
               # "no denials" only means something if Claude ran to the end.
               denials="Claude did not run (Claude step outcome: ${CLAUDE_OUTCOME:-none})."
